@@ -121,29 +121,65 @@ def build_resolve_prompt(problem: str, depth: Optional[int]) -> str:
     )
 
 
+def build_direct_prompt(problem: str) -> str:
+    return (
+        "You are checking one thing about a formal-logic problem.\n\n"
+        f"{problem}\n\n"
+        "An earlier attempt built a long derivation and may have wandered off. "
+        "A hypothesis that follows here follows in a few steps, most often from "
+        "a single fact read directly against it.\n\n"
+        "So go fact by fact, and for each one ask only:\n"
+        "  - does this fact on its own entail the hypothesis as written?\n"
+        "  - does it entail the negation of the hypothesis?\n"
+        "Then try the pairs of facts that share a term. Do not build a "
+        "conditional proof, do not argue by cases, and do not assume anything "
+        "the facts do not state.\n\n"
+        "Watch the polarity. The hypothesis may itself be a negation, a "
+        "conjunction or a conditional, and entailing \"not P\" is not the same "
+        "as failing to entail \"P\". A conjunction needs every part; a "
+        "conditional is about what follows from its antecedent, not about "
+        "whether the antecedent holds.\n\n"
+        "Finish in exactly one of these three ways:\n"
+        "  - a fact or pair entails the hypothesis: name them, then "
+        "REACHED: HYPOTHESIS and __PROVED__\n"
+        "  - a fact or pair entails its negation: name them, then "
+        "REACHED: NEGATION and __DISPROVED__\n"
+        "  - neither does: write REACHED: NEITHER and nothing after it\n\n"
+        "Name the facts you used. Do not write a label without them."
+    )
+
+
 async def recheck_one(session, sem, rec, problem, depth, model,
                       direction="prove") -> Dict[str, Any]:
     claimed = rec.get("synthesized_trace") or ""
     prompt = {"prove": lambda: build_prompt(problem, depth),
               "audit": lambda: build_audit_prompt(problem, claimed),
-              "resolve": lambda: build_resolve_prompt(problem, depth)}[direction]()
+              "resolve": lambda: build_resolve_prompt(problem, depth),
+              "direct": lambda: build_direct_prompt(problem)}[direction]()
     async with sem:
-        reply = await generate_reasoning_trace(session, prompt, model)
+        try:
+            reply = await generate_reasoning_trace(session, prompt, model)
+        except Exception as exc:
+            out = dict(rec)
+            out["cwa_recheck"] = {"direction": direction, "error": str(exc)[:200],
+                                  "flipped": False}
+            return out
     label = last_label(reply or "")
     cites = len(CITE_RE.findall(reply or ""))
     note = {"label": label, "citations": cites, "direction": direction}
 
-    if direction == "resolve":
+    if direction in ("resolve", "direct"):
         m = _REACHED_RE.search(reply or "")
         reached = m.group(1).upper() if m else None
         want = {"HYPOTHESIS": "__PROVED__", "NEGATION": "__DISPROVED__"}.get(reached)
-        accepted = (want is not None and label in (None, want)
-                    and cites >= MIN_CITATIONS)
+        floor = 1 if direction == "direct" else MIN_CITATIONS
+        accepted = (want is not None and label in (None, want) and cites >= floor)
         before = last_label(claimed)
         flipped = bool(accepted and want != before)
         note.update({"reached": reached, "accepted": accepted,
                      "before": before, "flipped": flipped})
-        header = "[Two-sided proof search]"
+        header = ("[Premise-by-premise check]" if direction == "direct"
+                  else "[Two-sided proof search]")
     else:
         want = "__PROVED__" if direction == "prove" else "__DISPROVED__"
         flipped = label == want and cites >= MIN_CITATIONS
@@ -170,7 +206,10 @@ async def main_async(args) -> None:
     krows = kraw.get("results", kraw) if isinstance(kraw, dict) else kraw
     problems = {r["sample_id"]: r.get("problem_text") or "" for r in krows}
 
-    if args.direction == "resolve":
+    if args.direction == "direct":
+        targets = list(rows)
+        side = "every sample"
+    elif args.direction == "resolve":
         targets = [r for r in rows
                    if justified_by_absence(r.get("synthesized_trace") or "")]
         side = "by absence"
@@ -192,7 +231,7 @@ async def main_async(args) -> None:
     by_id = {r["sample_id"]: r for r in done}
     merged = [by_id.get(r["sample_id"], r) for r in rows]
     n_flip = sum(1 for r in done if r["cwa_recheck"]["flipped"])
-    if args.direction == "resolve":
+    if args.direction in ("resolve", "direct"):
         acc = sum(1 for r in done if r["cwa_recheck"].get("accepted"))
         nei = sum(1 for r in done if r["cwa_recheck"].get("reached") == "NEITHER")
         print(f"  closed a chain: {acc}   left open: {nei}   "
@@ -214,7 +253,7 @@ def main() -> None:
     ap.add_argument("--synth", required=True)
     ap.add_argument("--k_traces", required=True)
     ap.add_argument("--expected_depth", type=int, default=None)
-    ap.add_argument("--direction", choices=["prove", "audit", "resolve"], default="prove",
+    ap.add_argument("--direction", choices=["prove", "audit", "resolve", "direct"], default="prove",
                     help="Which side the errors sit on. 'prove' searches again "
                          "for a derivation on the samples answered __DISPROVED__; "
                          "'audit' checks the claimed derivation on the samples "
